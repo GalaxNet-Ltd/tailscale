@@ -352,6 +352,10 @@ type Server struct {
 	// that the control server will allow the node to adopt that tag.
 	AdvertiseTags []string
 
+	// DisableLogTail disables remote log uploads for this node. Logf and UserLogf
+	// still receive local diagnostics.
+	DisableLogTail bool
+
 	// Tun, if non-nil, specifies a custom tun.Device to use for packet I/O.
 	//
 	// This field must be set before calling Start.
@@ -1134,7 +1138,7 @@ func (s *Server) resolveAuthKey() (string, error) {
 }
 
 func (s *Server) startLogger(closePool *closeOnErrorPool, health *health.Tracker, tsLogf logger.Logf) error {
-	if !buildfeatures.HasLogTail || testenv.InTest() {
+	if s.DisableLogTail || !buildfeatures.HasLogTail || testenv.InTest() {
 		return nil
 	}
 	cfgPath := filepath.Join(s.rootPath, "tailscaled.log.conf")
