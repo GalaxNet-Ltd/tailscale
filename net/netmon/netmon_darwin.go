@@ -6,6 +6,7 @@ package netmon
 import (
 	"fmt"
 	"net/netip"
+	"os"
 	"strings"
 	"sync"
 
@@ -32,36 +33,77 @@ type unspecifiedMessage struct{}
 func (unspecifiedMessage) ignore() bool { return false }
 
 func newOSMon(_ *eventbus.Bus, logf logger.Logf, _ *Monitor) (osMon, error) {
+	socket, err := openRouteSocket()
+	if err != nil {
+		return nil, err
+	}
+	return &darwinRouteMon{logf: logf, socket: socket}, nil
+}
+
+func openRouteSocket() (*os.File, error) {
 	fd, err := unix.Socket(unix.AF_ROUTE, unix.SOCK_RAW, 0)
 	if err != nil {
 		return nil, err
 	}
-	return &darwinRouteMon{
-		logf: logf,
-		fd:   fd,
-	}, nil
+	unix.CloseOnExec(fd)
+	// A pollable file lets Close interrupt a pending read without reusing its fd.
+	if err := unix.SetNonblock(fd, true); err != nil {
+		unix.Close(fd)
+		return nil, err
+	}
+	return os.NewFile(uintptr(fd), "route socket"), nil
 }
 
 type darwinRouteMon struct {
-	logf      logger.Logf
-	fd        int // AF_ROUTE socket
-	buf       [2 << 10]byte
-	closeOnce sync.Once
+	logf logger.Logf
+	buf  [2 << 10]byte // owned by the receive pump
+
+	mu     sync.Mutex
+	socket *os.File // nil after Close
 }
 
 func (m *darwinRouteMon) Close() error {
-	var err error
-	m.closeOnce.Do(func() {
-		err = unix.Close(m.fd)
-	})
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.socket == nil {
+		return nil
+	}
+	err := m.socket.Close()
+	m.socket = nil
 	return err
 }
 
+// Wi-Fi transitions can invalidate a route socket. Serialize replacement with
+// Close so the receive pump cannot reopen a monitor during shutdown.
+func (m *darwinRouteMon) reopen(failed *os.File) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.socket != failed {
+		return nil
+	}
+	next, err := openRouteSocket()
+	if err != nil {
+		return err
+	}
+	m.socket = next
+	failed.Close()
+	return nil
+}
+
 func (m *darwinRouteMon) Receive() (message, error) {
+	m.mu.Lock()
+	socket := m.socket
+	m.mu.Unlock()
+	if socket == nil {
+		return nil, os.ErrClosed
+	}
 	for {
-		n, err := unix.Read(m.fd, m.buf[:])
+		n, err := socket.Read(m.buf[:])
 		if err != nil {
-			return nil, err
+			if reopenErr := m.reopen(socket); reopenErr != nil {
+				return nil, fmt.Errorf("%w (reopen route socket: %v)", err, reopenErr)
+			}
+			return nil, err // Monitor.pump paces retries.
 		}
 		msgs, err := func() (msgs []route.Message, err error) {
 			defer func() {

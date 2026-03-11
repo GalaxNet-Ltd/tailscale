@@ -5,8 +5,11 @@ package netmon
 
 import (
 	"encoding/hex"
+	"errors"
+	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/net/route"
 	"golang.org/x/sys/unix"
@@ -52,5 +55,43 @@ func TestSkipRouteMessage(t *testing.T) {
 				t.Errorf("skipRouteMessage = %v; want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestDarwinRouteMonReopensAndCloses(t *testing.T) {
+	om, err := newOSMon(nil, t.Logf, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := om.(*darwinRouteMon)
+	t.Cleanup(func() { m.Close() })
+	first := m.socket
+	first.Close() // model a socket invalidated by a network change
+	if _, err := m.Receive(); err == nil || m.socket == first {
+		t.Fatalf("receive error %v, replaced %v", err, m.socket != first)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		for {
+			if _, err := m.Receive(); err != nil {
+				done <- err
+				return
+			}
+		}
+	}()
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("receive after close: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("closing the monitor left a route read blocked")
+	}
+	if m.socket != nil {
+		t.Fatal("route socket reopened after Close")
 	}
 }
