@@ -372,11 +372,13 @@ type Server struct {
 	hostname            string
 	shutdownCtx         context.Context
 	shutdownCancel      context.CancelFunc
-	proxyCred           string        // SOCKS5 proxy auth for loopbackListener
-	localAPICred        string        // basic auth password for loopbackListener
-	loopbackListener    net.Listener  // optional loopback for localapi and proxies
-	localAPIListener    net.Listener  // in-memory, used by localClient
-	localClient         *local.Client // in-memory
+	proxyCred           string           // SOCKS5 proxy auth for loopbackListener
+	localAPICred        string           // basic auth password for loopbackListener
+	loopbackAddr        string           // last assigned loopback address, protected by mu
+	loopbackClosed      bool             // Close has retired the listener, protected by mu
+	loopbackListener    *net.TCPListener // optional loopback for localapi and proxies
+	localAPIListener    net.Listener     // in-memory, used by localClient
+	localClient         *local.Client    // in-memory
 	localAPIServer      *http.Server
 	resetServeStateOnce sync.Once
 	logbuffer           *filch.Filch
@@ -513,65 +515,132 @@ func (s *Server) Loopback() (addr string, proxyCred, localAPICred string, err er
 		return "", "", "", err
 	}
 
-	if s.loopbackListener == nil {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err := s.ensureLoopbackListenerLocked(""); err != nil {
+		return "", "", "", err
+	}
+	return s.loopbackAddr, s.proxyCred, s.localAPICred, nil
+}
+
+// RestartLoopbackIfNeeded restores the node's loopback listener after suspension,
+// keeping its credentials and reclaiming its previous port when possible.
+func (s *Server) RestartLoopbackIfNeeded() (addr string, proxyCred, localAPICred string, restarted bool, err error) {
+	if err := s.Start(); err != nil {
+		return "", "", "", false, err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.loopbackListener != nil {
+		// Check the owned listener before probing the address: another process
+		// may already have claimed the port of a closed listener.
+		if s.loopbackListener.SetDeadline(time.Time{}) == nil {
+			conn, err := net.DialTimeout("tcp", s.loopbackAddr, 250*time.Millisecond)
+			if err == nil {
+				conn.Close()
+				return s.loopbackAddr, s.proxyCred, s.localAPICred, false, nil
+			}
+		}
+		s.loopbackListener.Close()
+		s.loopbackListener = nil
+	}
+	if err := s.ensureLoopbackListenerLocked(s.loopbackAddr); err != nil {
+		return "", "", "", false, err
+	}
+	return s.loopbackAddr, s.proxyCred, s.localAPICred, true, nil
+}
+
+func (s *Server) ensureLoopbackListenerLocked(previousAddr string) error {
+	if s.loopbackClosed {
+		return net.ErrClosed
+	}
+	if s.loopbackListener != nil {
+		return nil
+	}
+	if err := s.initLoopbackCredsLocked(); err != nil {
+		return err
+	}
+	addr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)}
+	if previousAddr != "" {
+		previous, err := netip.ParseAddrPort(previousAddr)
+		if err != nil {
+			return err
+		}
+		addr.Port = int(previous.Port())
+	}
+	ln, err := net.ListenTCP("tcp4", addr)
+	if err != nil && addr.Port != 0 {
+		addr.Port = 0
+		ln, err = net.ListenTCP("tcp4", addr)
+	}
+	if err != nil {
+		return err
+	}
+	s.installLoopbackListenerLocked(ln)
+	return nil
+}
+
+func (s *Server) initLoopbackCredsLocked() error {
+	if s.proxyCred == "" {
 		var proxyCred [16]byte
 		if _, err := crand.Read(proxyCred[:]); err != nil {
-			return "", "", "", err
+			return err
 		}
 		s.proxyCred = hex.EncodeToString(proxyCred[:])
-
+	}
+	if s.localAPICred == "" {
 		var cred [16]byte
 		if _, err := crand.Read(cred[:]); err != nil {
-			return "", "", "", err
+			return err
 		}
 		s.localAPICred = hex.EncodeToString(cred[:])
-
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			return "", "", "", err
-		}
-		s.loopbackListener = ln
-
-		socksLn, httpLn := proxymux.SplitSOCKSAndHTTP(ln)
-
-		// TODO: add HTTP proxy support. Probably requires factoring
-		// out the CONNECT code from tailscaled/proxy.go that uses
-		// httputil.ReverseProxy and adding auth support.
-		go func() {
-			lah := localapi.NewHandler(localapi.HandlerConfig{
-				Actor:    ipnauth.Self,
-				Backend:  s.lb,
-				Logf:     s.logf,
-				LogID:    s.logid,
-				EventBus: s.sys.Bus.Get(),
-			})
-			lah.PermitWrite = true
-			lah.PermitRead = true
-			lah.RequiredPassword = s.localAPICred
-			h := &localSecHandler{h: lah, cred: s.localAPICred}
-
-			if err := http.Serve(httpLn, h); err != nil {
-				s.logf("localapi tcp serve error: %v", err)
-			}
-		}()
-		s5l := logger.WithPrefix(s.logf, "socks5: ")
-		s5s := &socks5.Server{
-			Logf:     s5l,
-			Dialer:   s.dialer.UserDial,
-			Username: "tsnet",
-			Password: s.proxyCred,
-		}
-		go func() {
-			s5l("SOCKS5 server exited: %v", s5s.Serve(socksLn))
-		}()
 	}
+	return nil
+}
 
-	lbAddr := s.loopbackListener.Addr()
-	if lbAddr == nil {
-		// https://github.com/tailscale/tailscale/issues/7488
-		panic("loopbackListener has no Addr")
+func (s *Server) installLoopbackListenerLocked(ln *net.TCPListener) {
+	s.loopbackListener = ln
+	s.loopbackAddr = ln.Addr().String()
+
+	socksLn, httpLn := proxymux.SplitSOCKSAndHTTP(ln)
+
+	// TODO: add HTTP proxy support. Probably requires factoring
+	// out the CONNECT code from tailscaled/proxy.go that uses
+	// httputil.ReverseProxy and adding auth support.
+	// Close can clear the server credentials while this listener is serving.
+	localAPICred := s.localAPICred
+	go func() {
+		lah := localapi.NewHandler(localapi.HandlerConfig{
+			Actor:    ipnauth.Self,
+			Backend:  s.lb,
+			Logf:     s.logf,
+			LogID:    s.logid,
+			EventBus: s.sys.Bus.Get(),
+		})
+		lah.PermitWrite = true
+		lah.PermitRead = true
+		lah.RequiredPassword = localAPICred
+		h := &localSecHandler{h: lah, cred: localAPICred}
+
+		if err := http.Serve(httpLn, h); err != nil && !errors.Is(err, net.ErrClosed) {
+			s.logf("localapi tcp serve error: %v", err)
+		}
+	}()
+	s5l := logger.WithPrefix(s.logf, "socks5: ")
+	s5s := &socks5.Server{
+		Logf:     s5l,
+		Dialer:   s.dialer.UserDial,
+		Username: "tsnet",
+		Password: s.proxyCred,
 	}
-	return lbAddr.String(), s.proxyCred, s.localAPICred, nil
+	go func() {
+		if err := s5s.Serve(socksLn); err != nil && !errors.Is(err, net.ErrClosed) {
+			s5l("SOCKS5 server exited: %v", err)
+		}
+	}()
 }
 
 type localSecHandler struct {
@@ -690,6 +759,12 @@ func (s *Server) close() {
 	for _, ln := range s.listeners {
 		ln.closeLocked()
 	}
+	s.loopbackClosed = true
+	if s.loopbackListener != nil {
+		s.loopbackListener.Close()
+		s.loopbackListener = nil
+	}
+	s.loopbackAddr, s.proxyCred, s.localAPICred = "", "", ""
 	s.mu.Unlock()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -727,9 +802,7 @@ func (s *Server) close() {
 	}
 	if s.localAPIListener != nil {
 		s.localAPIListener.Close()
-	}
-	if s.loopbackListener != nil {
-		s.loopbackListener.Close()
+		s.localAPIListener = nil
 	}
 
 	wg.Wait()
