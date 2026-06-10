@@ -10,15 +10,13 @@ import (
 )
 
 const (
-	// tcp{RX,TX}Buf{Min,Def,Max}Size mirror gVisor defaults. We leave these
-	// unchanged on iOS for now as to not increase pressure towards the
-	// NetworkExtension memory limit.
-	// TODO(jwhited): test memory/throughput impact of collapsing to values in _default.go
+	// NovaScale runs netstack in the app process. Keep the gVisor defaults
+	// for new sockets and allow larger windows for sustained transfers.
 	tcpRXBufMinSize = tcp.MinBufferSize
 	tcpRXBufDefSize = tcp.DefaultSendBufferSize
-	tcpRXBufMaxSize = tcp.MaxBufferSize
+	tcpRXBufMaxSize = 8 << 20 // 8 MiB
 
 	tcpTXBufMinSize = tcp.MinBufferSize
 	tcpTXBufDefSize = tcp.DefaultReceiveBufferSize
-	tcpTXBufMaxSize = tcp.MaxBufferSize
+	tcpTXBufMaxSize = 6 << 20 // 6 MiB
 )
