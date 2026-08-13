@@ -147,6 +147,16 @@ type Resolver struct {
 	// if a refresh fails.
 	UseLastGood bool
 
+	// ForwardTimeout, if non-zero, is the maximum time spent consulting
+	// Forward before trying LookupIPFallback. If zero, a default is used.
+	ForwardTimeout time.Duration
+
+	// RejectIP, if non-nil, is called for each normalized IP address returned
+	// by Forward and LookupIPFallback. Addresses for which RejectIP returns
+	// true are neither returned nor cached. If all answers are rejected, the
+	// lookup is treated as a failure so LookupIPFallback can run.
+	RejectIP func(netip.Addr) bool
+
 	// SingleHostStaticResult, if non-nil, is the static result of IPs that is returned
 	// by Resolver.LookupIP for any hostname. When non-nil, SingleHost must also be
 	// set with the expected name.
@@ -156,9 +166,10 @@ type Resolver struct {
 	// It is required when SingleHostStaticResult is present.
 	SingleHost string
 
-	// Logf optionally provides a log function to use for debug logs. If
-	// not present, log.Printf will be used. The prefix "dnscache: " will
-	// be added to all log messages printed with this logger.
+	// Logf optionally provides a log function to use for resolver logs. If
+	// not present, log.Printf will be used. Most routine logs are debug-only,
+	// while unusual events such as rejected answers are always logged. The
+	// prefix "dnscache: " is added to every message.
 	Logf logger.Logf
 
 	sf singleflight.Group[string, ipRes]
@@ -199,6 +210,17 @@ func (r *Resolver) dlogf(format string, args ...any) {
 	if debug() || debugLogging.Load() {
 		logf("dnscache: "+format, args...)
 	}
+}
+
+// logf writes an always-on resolver log. It is reserved for unusual events
+// that need to be visible without TS_DEBUG_DNS_CACHE, such as rejecting a
+// synthetic DNS answer or changing fallback mechanisms.
+func (r *Resolver) logf(format string, args ...any) {
+	logf := r.Logf
+	if logf == nil {
+		logf = log.Printf
+	}
+	logf("dnscache: "+format, args...)
 }
 
 // cloudHostResolver returns a Resolver for the current cloud hosting environment.
@@ -346,6 +368,9 @@ func (r *Resolver) lookupIPCacheExpired(host string) (ip, ip6 netip.Addr, allIPs
 }
 
 func (r *Resolver) lookupTimeoutForHost(host string) time.Duration {
+	if r.ForwardTimeout > 0 {
+		return r.ForwardTimeout
+	}
 	if r.UseLastGood {
 		if _, _, _, ok := r.lookupIPCacheExpired(host); ok {
 			// If we have some previous good value for this host,
@@ -362,6 +387,41 @@ func (r *Resolver) lookupTimeoutForHost(host string) time.Duration {
 	return 10 * time.Second
 }
 
+// filterIPs normalizes answers before applying the resolver policy. Disk
+// cache and resolver hooks may share their slices with other callers.
+func (r *Resolver) filterIPs(host, source string, ips []netip.Addr) []netip.Addr {
+	for i, addr := range ips {
+		ip := addr.Unmap()
+		if ip == addr && (r.RejectIP == nil || !r.RejectIP(ip)) {
+			continue
+		}
+		out := make([]netip.Addr, i, len(ips))
+		copy(out, ips[:i])
+		for _, addr := range ips[i:] {
+			ip := addr.Unmap()
+			if r.RejectIP != nil && r.RejectIP(ip) {
+				r.logf("rejected %s DNS answer for %q containing synthetic IPs [%v]", source, host, ip)
+				continue
+			}
+			out = append(out, ip)
+		}
+		return out
+	}
+	return ips
+}
+
+func (r *Resolver) lookupFallback(ctx context.Context, host string) ([]netip.Addr, error) {
+	ips, err := r.LookupIPFallback(ctx, host)
+	ips = r.filterIPs(host, "fallback", ips)
+	if err != nil {
+		return nil, err
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("fallback returned no usable IPs for %q", host)
+	}
+	return ips, nil
+}
+
 func (r *Resolver) lookupIP(ctx context.Context, host string) (ip, ip6 netip.Addr, allIPs []netip.Addr, err error) {
 	if ip, ip6, allIPs, ok := r.lookupIPCache(host); ok {
 		r.dlogf("%q found in cache as %v", host, ip)
@@ -375,19 +435,24 @@ func (r *Resolver) lookupIP(ctx context.Context, host string) (ip, ip6 netip.Add
 	src := srcForward
 	if r.LookupIPForTest != nil && testenv.InTest() {
 		ips, err = r.LookupIPForTest(ctx, host)
+		ips = r.filterIPs(host, src, ips)
 	} else {
 		ips, err = r.fwd().LookupNetIP(lookupCtx, "ip", host)
+		ips = r.filterIPs(host, src, ips)
 		if err != nil || len(ips) == 0 {
 			if resolver, ok := r.cloudHostResolver(); ok {
 				r.dlogf("resolving %q via cloud resolver", host)
 				src = srcCloud
 				ips, err = resolver.LookupNetIP(lookupCtx, "ip", host)
+				ips = r.filterIPs(host, srcCloud, ips)
 			}
 		}
 	}
 	if buildfeatures.HasDNSResolveCache && (err != nil || len(ips) == 0) {
 		if f, ok := HookLookupDiskCache.GetOk(); ok {
-			if cached, ok := f(host); ok {
+			cached, ok := f(host)
+			cached = r.filterIPs(host, srcDisk, cached)
+			if ok && len(cached) > 0 {
 				r.dlogf("resolving %q from disk cache after error", host)
 				metricDiskFallbackHit.Add(1)
 				ips, err, src = cached, nil, srcDisk
@@ -399,7 +464,7 @@ func (r *Resolver) lookupIP(ctx context.Context, host string) (ip, ip6 netip.Add
 	if (err != nil || len(ips) == 0) && r.LookupIPFallback != nil {
 		lookupCtx, lookupCancel := context.WithTimeout(ctx, 30*time.Second)
 		defer lookupCancel()
-		fbIPs, fbErr := r.LookupIPFallback(lookupCtx, host)
+		fbIPs, fbErr := r.lookupFallback(lookupCtx, host)
 		if !errors.Is(fbErr, ErrNoFallback) {
 			if err != nil {
 				r.dlogf("tried fallback resolver for %q due to error", host)
@@ -418,11 +483,6 @@ func (r *Resolver) lookupIP(ctx context.Context, host string) (ip, ip6 netip.Add
 	}
 	if len(ips) == 0 {
 		return netip.Addr{}, netip.Addr{}, nil, fmt.Errorf("no IPs for %q found", host)
-	}
-
-	// Unmap everything; LookupNetIP can return mapped addresses (see #5698)
-	for i := range ips {
-		ips[i] = ips[i].Unmap()
 	}
 
 	have4 := false
@@ -515,7 +575,7 @@ func (d *dialer) DialContext(ctx context.Context, network, address string) (retC
 		if !d.shouldTryBootstrap(ctx, ret, dc) {
 			return
 		}
-		ips, err := d.dnsCache.LookupIPFallback(ctx, host)
+		ips, err := d.dnsCache.lookupFallback(ctx, host)
 		if err != nil {
 			// Return with original error
 			return
