@@ -37,6 +37,7 @@ import (
 	"tailscale.com/hostinfo"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/net/batching"
+	"tailscale.com/net/dnscache"
 	"tailscale.com/net/netcheck"
 	"tailscale.com/net/neterror"
 	"tailscale.com/net/netmon"
@@ -172,6 +173,7 @@ type Conn struct {
 	extraRootCAs           *x509.CertPool                                          // additional trusted root CAs; or nil
 	controlKnobs           *controlknobs.Knobs                                     // or nil
 	derpAppName            string                                                  // or empty, see Options.DERPAppName
+	dnsCache               *dnscache.Resolver                                      // must be non-nil
 
 	// ================================================================
 	// No locking required to access these fields, either because
@@ -480,6 +482,10 @@ type Options struct {
 	// It must be non-nil.
 	NetMon *netmon.Monitor
 
+	// DNSCache is the resolver to use for control-plane DERP hostnames.
+	// If nil, the package-global dnscache resolver is used.
+	DNSCache *dnscache.Resolver
+
 	// HealthTracker optionally specifies the health tracker to
 	// report errors and warnings to.
 	HealthTracker *health.Tracker
@@ -698,6 +704,10 @@ func NewConn(opts Options) (*Conn, error) {
 	}
 
 	c.netMon = opts.NetMon
+	c.dnsCache = opts.DNSCache
+	if c.dnsCache == nil {
+		c.dnsCache = dnscache.Get()
+	}
 	c.health = opts.HealthTracker
 	c.extraRootCAs = opts.ExtraRootCAs
 	c.derpAppName = opts.DERPAppName
@@ -714,6 +724,7 @@ func NewConn(opts Options) (*Conn, error) {
 		SkipExternalNetwork: inTest(),
 		PortMapper:          c.portMapper,
 		UseDNSCache:         true,
+		DNSCache:            c.dnsCache,
 	}
 
 	c.metrics = registerMetrics(opts.Metrics)
