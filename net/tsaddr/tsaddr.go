@@ -37,13 +37,14 @@ func CGNATRange() netip.Prefix {
 }
 
 var (
-	cgnatRange        oncePrefix
-	syntheticDNSRange oncePrefix
-	tsUlaRange        oncePrefix
-	tsViaRange        oncePrefix
-	ula4To6Range      oncePrefix
-	ulaEph6Range      oncePrefix
-	serviceIPv6       oncePrefix
+	cgnatRange          oncePrefix
+	syntheticDNSv4Range oncePrefix
+	syntheticDNSv6Range oncePrefix
+	tsUlaRange          oncePrefix
+	tsViaRange          oncePrefix
+	ula4To6Range        oncePrefix
+	ulaEph6Range        oncePrefix
+	serviceIPv6         oncePrefix
 )
 
 // TailscaleServiceIP returns the IPv4 listen address of services
@@ -85,13 +86,17 @@ func IsTailscaleIPv4(ip netip.Addr) bool {
 	return CGNATRange().Contains(ip) && !ChromeOSVMRange().Contains(ip)
 }
 
-// IsSyntheticDNSIP reports whether ip is in 198.18.0.0/15, the benchmarking
-// range used by some VPN DNS proxies for synthetic ("fake IP") answers.
-//
-// An IPv4-mapped IPv6 address is treated the same as its IPv4 address.
+// IsSyntheticDNSIP reports whether ip is a known synthetic VPN DNS answer.
+// Some iOS VPNs embed an IPv4 address from 198.18.0.0/15 in fd27:712::/96
+// for their AAAA answer. This yields the narrower IPv6 range below.
 func IsSyntheticDNSIP(ip netip.Addr) bool {
-	syntheticDNSRange.Do(func() { mustPrefix(&syntheticDNSRange.v, "198.18.0.0/15") })
-	return syntheticDNSRange.v.Contains(ip.Unmap())
+	ip = ip.Unmap()
+	if ip.Is4() {
+		syntheticDNSv4Range.Do(func() { mustPrefix(&syntheticDNSv4Range.v, "198.18.0.0/15") })
+		return syntheticDNSv4Range.v.Contains(ip)
+	}
+	syntheticDNSv6Range.Do(func() { mustPrefix(&syntheticDNSv6Range.v, "fd27:712::c612:0/111") })
+	return syntheticDNSv6Range.v.Contains(ip)
 }
 
 // TailscaleULARange returns the IPv6 Unique Local Address range that

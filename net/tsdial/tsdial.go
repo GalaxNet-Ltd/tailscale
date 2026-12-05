@@ -804,7 +804,7 @@ func (d *Dialer) NewControlPlaneDNSResolver(logf logger.Logf) *dnscache.Resolver
 		logf = d.Logf
 	}
 	if logf != nil {
-		logf("dnsfallback: control-plane DNS safeguard enabled; rejecting 198.18.0.0/15, fallback order: DERP bootstrap then physical UDP/TCP")
+		logf("dnsfallback: control-plane DNS safeguard enabled; rejecting synthetic IPv4 and IPv6 answers, fallback order: DERP bootstrap then physical UDP/TCP")
 	}
 	return &dnscache.Resolver{
 		Forward:          dnscache.Get().Forward,

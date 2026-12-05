@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/gaissmai/bart"
+	"tailscale.com/net/dnscache"
 	"tailscale.com/net/netmon"
 )
 
@@ -41,6 +42,54 @@ func TestNewControlPlaneDNSResolver(t *testing.T) {
 	}
 	if got := logs.String(); !strings.Contains(got, "control-plane DNS safeguard enabled") {
 		t.Fatalf("missing always-on safeguard log in %q", got)
+	}
+}
+
+func TestControlPlaneDialWithSyntheticIPv6(t *testing.T) {
+	fake4 := netip.MustParseAddr("198.18.2.215")
+	fake6 := netip.MustParseAddr("fd27:712::c612:2d7")
+	real4 := netip.MustParseAddr("203.0.113.10")
+	real6 := netip.MustParseAddr("fd42::c612:2d7")
+	for _, tt := range []struct {
+		name              string
+		answers           []netip.Addr
+		wantDial          netip.Addr
+		wantFallbackCalls int
+	}{
+		{"synthetic-pair", []netip.Addr{fake4, fake6}, real4, 1},
+		{"synthetic-AAAA-only", []netip.Addr{fake6}, real4, 1},
+		{"genuine-private-AAAA", []netip.Addr{fake4, real6}, real6, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			d := NewDialer(netmon.NewStatic())
+			defer d.Close()
+			r := d.NewControlPlaneDNSResolver(t.Logf)
+			r.LookupIPForTest = func(context.Context, string) ([]netip.Addr, error) {
+				return tt.answers, nil
+			}
+			var fallbacks int
+			r.LookupIPFallback = func(context.Context, string) ([]netip.Addr, error) {
+				fallbacks++
+				return []netip.Addr{real4}, nil
+			}
+			wantAddr := netip.AddrPortFrom(tt.wantDial, 443).String()
+			dial := dnscache.Dialer(func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if addr != wantAddr {
+					t.Errorf("dialed %s, want %s", addr, wantAddr)
+				}
+				client, server := net.Pipe()
+				server.Close()
+				return client, nil
+			}, r)
+			c, err := dial(t.Context(), "tcp", "control.example:443")
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.Close()
+			if fallbacks != tt.wantFallbackCalls {
+				t.Errorf("fallback calls = %d, want %d", fallbacks, tt.wantFallbackCalls)
+			}
+		})
 	}
 }
 
